@@ -93,28 +93,40 @@ func (h *ChatHandler) handleWebChat(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
-	// Extract latest user message as query (not full history)
-	// Skip auto-generated messages like "predict next message" from MiMo Code
-	query := extractLatestOpenAIUserMessage(req.Messages)
-	if query == "" {
-		// All user messages were auto-generated (e.g. predict next message) — skip
-		log.Printf("[filter] all user messages auto-generated, returning empty response")
-		writeError(w, http.StatusBadRequest, "no valid user message")
-		return
-	}
+	hasTools := len(req.Tools) > 0
 
-	// Look up or create conversation using hash of first message as key
-	firstMsg := extractFirstOpenAIUserMessage(req.Messages)
-	key := convstore.DeriveKey(firstMsg, model)
-	convID, parentID := h.convStore.GetOrCreate(key)
+	var query string
+	var key string
+	var convID string
+	var parentID string
 
-	// Inject tool definitions into query so MiMo knows what tools are available
-	if len(req.Tools) > 0 {
-		toolPrompt := buildToolPrompt(req.Tools)
-		query = toolPrompt + "\n\n" + query
-		log.Printf("[tools] stateful prompt with %d tools, query len=%d, key=%s, convID=%s, parentID=%s",
-			len(req.Tools), len(query), key[:8], convID[:8], parentID[:min(len(parentID), 8)])
+	if hasTools {
+		// Tool requests must use the complete client-side history.
+		// This preserves assistant tool_calls and tool results.
+		query = promptcompat.BuildOpenAIPrompt(req.Messages, req.Tools)
+
+		if strings.TrimSpace(query) == "" {
+			writeError(w, http.StatusBadRequest, "no valid messages")
+			return
+		}
+
+		// Leave convID/parentID empty. WebClient will create a fresh
+		// MiMo conversation so server-side history is not duplicated.
+		log.Printf("[tools] stateless OpenAI prompt with %d tools, query len=%d",
+			len(req.Tools), len(query))
 		log.Printf("[tools] query content: %q", query[:min(len(query), 300)])
+	} else {
+		// Ordinary chat keeps the existing stateful behavior.
+		query = extractLatestOpenAIUserMessage(req.Messages)
+		if query == "" {
+			log.Printf("[filter] all user messages auto-generated, returning empty response")
+			writeError(w, http.StatusBadRequest, "no valid user message")
+			return
+		}
+
+		firstMsg := extractFirstOpenAIUserMessage(req.Messages)
+		key = convstore.DeriveKey(firstMsg, model)
+		convID, parentID = h.convStore.GetOrCreate(key)
 	}
 
 	stats.Get().IncrConcurrency()
@@ -183,7 +195,7 @@ func (h *ChatHandler) handleWebChat(ctx context.Context, w http.ResponseWriter, 
 	}()
 
 	if stream {
-		h.streamWebToOpenAI(w, model, msgChan, len(req.Tools) > 0)
+		h.streamWebToOpenAI(w, model, msgChan, hasTools)
 	} else {
 		h.nonStreamWebToOpenAI(w, model, msgChan)
 	}
@@ -205,16 +217,23 @@ func (h *ChatHandler) handleWebChat(ctx context.Context, w http.ResponseWriter, 
 			model, u.PromptTokens, u.CompletionTokens, cached, reasoning)
 	}
 
-	// 保存对话到 MiMo 官网 + 更新 parentId（仅在有实际内容时）
+	// Only ordinary stateful chats update the conversation store.
 	hasContent := <-hasContentChan
-	if convID != "" && hasContent {
-		go client.SaveConversation(context.Background(), convID, query)
-	}
-	if lastMsgID := <-lastMsgIDChan; lastMsgID != "" && hasContent {
-		h.convStore.SetParentID(key, lastMsgID)
-		log.Printf("[conv] updated parentId for key=%s convID=%s: %s", key[:8], convID[:8], lastMsgID[:min(len(lastMsgID), 8)])
-	} else if !hasContent {
-		log.Printf("[conv] empty response, keeping previous parentId for key=%s convID=%s", key[:8], convID[:8])
+	lastMsgID := <-lastMsgIDChan
+
+	if !hasTools {
+		if convID != "" && hasContent {
+			go client.SaveConversation(context.Background(), convID, query)
+		}
+
+		if lastMsgID != "" && hasContent {
+			h.convStore.SetParentID(key, lastMsgID)
+			log.Printf("[conv] updated parentId for key=%s convID=%s: %s",
+				key[:8], convID[:8], lastMsgID[:min(len(lastMsgID), 8)])
+		} else if !hasContent {
+			log.Printf("[conv] empty response, keeping previous parentId for key=%s convID=%s",
+				key[:8], convID[:8])
+		}
 	}
 }
 
@@ -250,13 +269,17 @@ func (h *ChatHandler) streamWebToOpenAI(w http.ResponseWriter, model string, eve
 			continue
 		}
 		buffered.WriteString(c)
-		// Stream text chunks immediately
-		writeChunk(c, false)
+
+		// Do not stream raw DSML when tools are enabled.
+		// Wait until the full response can be parsed as tool_calls.
+		if !hasTools {
+			writeChunk(c, false)
+		}
 	}
 
 	finalText := strings.TrimSpace(buffered.String())
 	log.Printf("[tools] raw output (len=%d): %q", len(finalText), finalText[:min(len(finalText), 500)])
-	if toolcall.HasToolCallSyntax(finalText) {
+	if hasTools && toolcall.HasToolCallSyntax(finalText) {
 		calls := toolcall.ParseToolCallsFromText(finalText)
 		log.Printf("[tools] parsed %d calls from text", len(calls))
 		for i, c := range calls {
@@ -272,7 +295,12 @@ func (h *ChatHandler) streamWebToOpenAI(w http.ResponseWriter, model string, eve
 			return
 		}
 	}
-
+	
+	if hasTools && finalText != "" {
+		// A tool-enabled request can still return normal assistant text.
+		writeChunk(finalText, false)
+	}
+	
 	writeChunk("", true)
 	fmt.Fprintf(w, "data: [DONE]\n\n")
 	flusher.Flush()
